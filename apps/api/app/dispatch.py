@@ -24,6 +24,33 @@ import threading
 from pathlib import Path
 from typing import Any
 
+_IS_WINDOWS = os.name == "nt"
+# Group the worker subprocess under its own process group/session so a timeout can
+# kill the whole tree (a stuck download spawned by the op, not just its direct
+# child), not just the one PID `Popen` returned.
+_GROUP_KWARGS: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if _IS_WINDOWS
+    else {"start_new_session": True}
+)
+
+
+def _kill_process_tree(process: "subprocess.Popen[bytes]") -> None:
+    if _IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            check=False,
+            capture_output=True,
+        )
+    else:
+        import signal
+
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
 from . import s3_signing
 
 _WORKERS_DIR = (Path(__file__).resolve().parents[3] / "workers").resolve()
@@ -88,14 +115,14 @@ class LocalDispatcher:
                         env=env,
                         stdout=log_file,
                         stderr=subprocess.STDOUT,
+                        **_GROUP_KWARGS,
                     )
                     with self._lock:
                         self._processes[job_id] = process
                     try:
                         process.wait(timeout=_job_timeout_seconds())
                     except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                        _kill_process_tree(process)
             finally:
                 with self._lock:
                     self._processes.pop(job_id, None)
@@ -120,24 +147,24 @@ class LocalDispatcher:
             env = {**os.environ, **env_overrides}
             log_path = _job_log_path(env, f"system-{id(message):x}")
             with open(log_path, "wb") as log_file:
+                process = subprocess.Popen(  # noqa: S603 — fixed argv, no shell, no user-controlled command
+                    [
+                        _workers_python(),
+                        "-c",
+                        "import sys\nfrom core import consumer\n"
+                        "consumer.handle_message(sys.argv[1])\n",
+                        message,
+                    ],
+                    cwd=str(_WORKERS_DIR),
+                    env=env,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    **_GROUP_KWARGS,
+                )
                 try:
-                    subprocess.run(  # noqa: S603 — fixed argv, no shell, no user-controlled command
-                        [
-                            _workers_python(),
-                            "-c",
-                            "import sys\nfrom core import consumer\n"
-                            "consumer.handle_message(sys.argv[1])\n",
-                            message,
-                        ],
-                        cwd=str(_WORKERS_DIR),
-                        env=env,
-                        stdout=log_file,
-                        stderr=subprocess.STDOUT,
-                        check=False,
-                        timeout=_job_timeout_seconds(),
-                    )
+                    process.wait(timeout=_job_timeout_seconds())
                 except subprocess.TimeoutExpired:
-                    pass
+                    _kill_process_tree(process)
 
 
 _dispatcher: LocalDispatcher | None = None

@@ -18,6 +18,7 @@ import hmac
 import os
 import secrets
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,26 @@ def _token_path(settings: Any) -> Path:
 _MIN_TOKEN_LENGTH = 32
 
 
+def _atomic_write_0600(path: Path, value: str) -> None:
+    """Write `value` to `path` via a same-directory temp file + `os.replace` — the
+    replace is atomic, so a concurrent reader never observes a partially-written or
+    empty file, and this works whether or not `path` already exists (unlike
+    `O_CREAT|O_EXCL`, which fails if `path` exists even when its contents are
+    invalid and need replacing)."""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(value)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def load_or_create_pairing_token(settings: Any) -> str:
     path = _token_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,18 +68,17 @@ def load_or_create_pairing_token(settings: Any) -> str:
         existing = path.read_text(encoding="utf-8").strip()
         if len(existing) >= _MIN_TOKEN_LENGTH:
             return existing
-        # Empty or truncated (e.g. a prior crash mid-write) — regenerate below
-        # rather than pairing against a weak/unusable token.
+        # Empty or truncated (e.g. a prior crash mid-write) — fall through and
+        # atomically replace it; never pair against a weak/unusable token.
 
-    token = secrets.token_urlsafe(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        # Lost a create race to another process — use whatever it wrote.
-        return path.read_text(encoding="utf-8").strip()
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(token)
-    return token
+    _atomic_write_0600(path, secrets.token_urlsafe(32))
+    # Re-read rather than trusting the in-memory value: under a concurrent call
+    # from another process, this read reflects whichever write actually landed
+    # last, so every caller stays consistent with what's on disk.
+    existing = path.read_text(encoding="utf-8").strip()
+    if len(existing) < _MIN_TOKEN_LENGTH:
+        raise RuntimeError(f"failed to persist a valid pairing token at {path}")
+    return existing
 
 
 class PairingMiddleware(BaseHTTPMiddleware):
@@ -66,6 +86,13 @@ class PairingMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self._settings = settings
         self._token = token if token is not None else load_or_create_pairing_token(settings)
+        if len(self._token) < _MIN_TOKEN_LENGTH:
+            # load_or_create_pairing_token() never returns a short value, and an
+            # explicitly passed-in token is test-only — this is a belt-and-suspenders
+            # check so a bug (or a bad test fixture) fails closed at startup instead
+            # of running with a weak/empty token `hmac.compare_digest` could match
+            # against an attacker-supplied empty-ish header.
+            raise RuntimeError("pairing token is missing or too short")
 
     @property
     def token(self) -> str:

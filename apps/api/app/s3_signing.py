@@ -33,6 +33,7 @@ import hmac
 import os
 import secrets
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -54,6 +55,26 @@ def _secret_path() -> Path:
 _MIN_SECRET_LENGTH = 32
 
 
+def _atomic_write_0600(path: Path, value: str) -> None:
+    """Write `value` to `path` via a same-directory temp file + `os.replace` — the
+    replace is atomic, so a concurrent reader never observes a partially-written or
+    empty file, and this works whether or not `path` already exists (unlike
+    `O_CREAT|O_EXCL`, which fails if `path` exists even when its contents are
+    invalid and need replacing)."""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(value)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def load_or_create_shim_secret() -> str:
     path = _secret_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,18 +87,17 @@ def load_or_create_shim_secret() -> str:
         existing = path.read_text(encoding="utf-8").strip()
         if len(existing) >= _MIN_SECRET_LENGTH:
             return existing
-        # Empty or truncated (e.g. a prior crash mid-write) — regenerate below
-        # rather than signing with a weak/unusable secret.
+        # Empty or truncated (e.g. a prior crash mid-write) — fall through and
+        # atomically replace it; never sign with a weak/unusable secret.
 
-    secret = secrets.token_urlsafe(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        # Lost a create race to another process — use whatever it wrote.
-        return path.read_text(encoding="utf-8").strip()
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(secret)
-    return secret
+    _atomic_write_0600(path, secrets.token_urlsafe(32))
+    # Re-read rather than trusting the in-memory value: under a concurrent call
+    # from another process, this read reflects whichever write actually landed
+    # last, so every caller stays consistent with what's on disk.
+    existing = path.read_text(encoding="utf-8").strip()
+    if len(existing) < _MIN_SECRET_LENGTH:
+        raise RuntimeError(f"failed to persist a valid S3 shim secret at {path}")
+    return existing
 
 
 def _signature(
@@ -118,6 +138,11 @@ def verify_request(request: Request, *, method: str, bucket: str, key: str) -> N
     token header or a valid, unexpired HMAC query signature for this exact
     (method, bucket, key[, uploadId, partNumber])."""
     secret = load_or_create_shim_secret()
+    if len(secret) < _MIN_SECRET_LENGTH:
+        # load_or_create_shim_secret() never returns a short value — this is a
+        # belt-and-suspenders check so a bug there fails closed (403) instead of
+        # comparing against a weak/empty secret.
+        raise HTTPException(500, "S3 shim secret not configured")
 
     header = request.headers.get(WORKER_TOKEN_HEADER, "")
     if header and hmac.compare_digest(header, secret):

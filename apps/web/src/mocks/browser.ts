@@ -13,7 +13,7 @@ const livePrefixes = (import.meta.env.VITE_LIVE_API_PATHS ?? '')
 const activeHandlers = livePrefixes.length
   ? handlers.filter((handler) => {
       const path = String(handler.info.path)
-      return !livePrefixes.some((prefix) => path.startsWith(prefix))
+      return !livePrefixes.some((prefix: string) => path.startsWith(prefix))
     })
   : handlers
 

@@ -3,20 +3,22 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "modelforge-api"
+name = "modelforge-agent"
 version = "0.1.0"
-description = "ModelForge FastAPI backend (Lambda via Mangum, DynamoDB for state)"
+description = "ModelForge local agent: FastAPI run via uvicorn, SQLite + local-filesystem state (see docs/ARCHITECTURE.md)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "pydantic-settings>=2.5",
-    "mangum>=0.17",
     "PyJWT[crypto]>=2.9",
     "boto3>=1.35",
     "huggingface-hub>=0.25",
     "jsonschema>=4",
-    "stripe>=11,<12",
+    "psutil>=6.0",
 ]
+# mangum/stripe are no longer required by the local agent (Lambda + billing are AWS-path
+# only — see docs/ARCHITECTURE.md). Left out of the base deps rather than removed from
+# the source files that still import them, per the no-blind-deletion rule.
 # modelforge-catalog and modelforge-db aren't on PyPI: install them editable alongside
 # this package (see Makefile / CI, which run
 # `pip install -e packages/catalog -e packages/db -e apps/api`).

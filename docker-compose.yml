@@ -1,16 +1,54 @@
+# Run the ModelForge local agent in Docker instead of a host Python venv.
+#
+#   CPU (default, works everywhere):
+#     docker compose up agent
+#
+#   GPU (needs an NVIDIA driver + the NVIDIA Container Toolkit installed on the host —
+#   see docs/LOCAL_SETUP.md):
+#     docker compose --profile gpu up agent-gpu
+#
+# Both services build apps/api/Dockerfile from the same pinned lock file
+# (workers/images/cpu-convert/requirements.lock.txt — see that Dockerfile's header for
+# why) — the only difference is agent-gpu's TORCH_INDEX build arg, which swaps torch's
+# CPU-only wheel for the CUDA 12.4 one. They get separate image tags (:cpu / :gpu) so
+# building one doesn't clobber the other's cached image.
+#
+# Either way the agent prints its pairing token to the container logs on startup
+# (`docker compose logs -f agent`) — enter it in the web UI's Settings page same as a
+# native run. The frontend still runs separately (`cd apps/web && npm run dev`, or the
+# deployed Vercel site) and connects to whichever of these is running on 127.0.0.1:8420.
 services:
-  localstack:
-    image: localstack/localstack:3
+  agent:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    image: modelforge-agent:cpu
     ports:
-      - "4566:4566"
-    environment:
-      - SERVICES=s3,sqs,dynamodb,kms
-      - AWS_DEFAULT_REGION=us-east-1
-      - AWS_ACCESS_KEY_ID=test
-      - AWS_SECRET_ACCESS_KEY=test
+      - "127.0.0.1:8420:8420"
     volumes:
-      - "./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh:ro"
-      - "localstack-data:/var/lib/localstack"
+      - modelforge-data:/data
+    restart: unless-stopped
+
+  agent-gpu:
+    profiles: ["gpu"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      args:
+        TORCH_INDEX: https://download.pytorch.org/whl/cu124
+    image: modelforge-agent:gpu
+    ports:
+      - "127.0.0.1:8420:8420"
+    volumes:
+      - modelforge-data:/data
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
 volumes:
-  localstack-data:
+  modelforge-data:

@@ -1,23 +1,21 @@
-"""ModelRepository: per-user model metadata, listed newest-first via GSI1."""
+"""ModelRepository: per-user model metadata. SQLite-backed (local-first)."""
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from typing import Any
 
-from boto3.dynamodb.conditions import Key
-from botocore.exceptions import ClientError
-
-from ..client import GSI1_NAME, get_table
 from ..exceptions import NotFoundError
-from ..keys import gsi1sk_for_listing, model_sk, user_pk
 from ..records import ModelRecord
+from ..sqlite_client import get_connection
 from ..ttl import MODEL_RETENTION_SECONDS, ttl_from_now
-from .base import decimalize, jsonify, new_id, now_iso, raise_not_found_on_condition_failure
+from .base import new_id, now_iso
 
 
 class ModelRepository:
-    def __init__(self, table: Any = None) -> None:
-        self._table = table if table is not None else get_table()
+    def __init__(self, connection: sqlite3.Connection | None = None) -> None:
+        self._conn = connection if connection is not None else get_connection()
 
     def create(
         self,
@@ -38,67 +36,65 @@ class ModelRepository:
         model_id = model_id or new_id()
         timestamp = now_iso()
         ttl = ttl_from_now(ttl_seconds if ttl_seconds is not None else MODEL_RETENTION_SECONDS)
-        item = {
-            "PK": user_pk(user_id),
-            "SK": model_sk(model_id),
-            "GSI1PK": user_pk(user_id),
-            "GSI1SK": gsi1sk_for_listing("MODEL", timestamp, model_id),
-            "entityType": "MODEL",
-            "userId": user_id,
-            "modelId": model_id,
-            "filename": filename,
-            "s3Key": s3_key,
-            "sizeBytes": size_bytes,
-            "format": format,
-            "family": family,
-            "bits": decimalize(bits),
-            "paramCount": param_count,
-            "details": decimalize(details or {}),
-            "status": status,
-            "createdAt": timestamp,
-            "updatedAt": timestamp,
-            "ttl": ttl,
-        }
-        self._table.put_item(Item=item)
-        return _to_record(item)
+        self._conn.execute(
+            """INSERT INTO models
+                (user_id, model_id, filename, s3_key, size_bytes, format, family, bits,
+                 param_count, details, status, created_at, updated_at, ttl)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                user_id,
+                model_id,
+                filename,
+                s3_key,
+                size_bytes,
+                format,
+                family,
+                bits,
+                param_count,
+                json.dumps(details or {}),
+                status,
+                timestamp,
+                timestamp,
+                ttl,
+            ),
+        )
+        self._conn.commit()
+        return self.get(user_id, model_id)
 
     def get(self, user_id: str, model_id: str) -> ModelRecord:
-        response = self._table.get_item(Key={"PK": user_pk(user_id), "SK": model_sk(model_id)})
-        item = response.get("Item")
-        if item is None:
+        row = self._conn.execute(
+            "SELECT * FROM models WHERE user_id = ? AND model_id = ?", (user_id, model_id)
+        ).fetchone()
+        if row is None:
             raise NotFoundError(f"model {model_id!r} not found for user {user_id!r}")
-        return _to_record(item)
+        return _to_record(row)
 
     def list_for_user(self, user_id: str, *, limit: int = 50) -> list[ModelRecord]:
-        response = self._table.query(
-            IndexName=GSI1_NAME,
-            KeyConditionExpression=(
-                Key("GSI1PK").eq(user_pk(user_id)) & Key("GSI1SK").begins_with("MODEL#")
-            ),
-            ScanIndexForward=False,
-            Limit=limit,
-        )
-        return [_to_record(item) for item in response.get("Items", [])]
+        rows = self._conn.execute(
+            # created_at has sub-second but not guaranteed-unique resolution — two
+            # rows created in the same instant would otherwise sort arbitrarily.
+            # SQLite's implicit rowid increases with insertion order, so it's a
+            # reliable "actually newest" tiebreaker regardless of clock resolution.
+            "SELECT * FROM models WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [_to_record(row) for row in rows]
 
     def update_status(self, user_id: str, model_id: str, status: str) -> ModelRecord:
-        try:
-            response = self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": model_sk(model_id)},
-                UpdateExpression="SET #status = :status, updatedAt = :updatedAt",
-                ConditionExpression="attribute_exists(PK)",
-                ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={":status": status, ":updatedAt": now_iso()},
-                ReturnValues="ALL_NEW",
-            )
-        except ClientError as error:
-            raise_not_found_on_condition_failure(
-                error, f"model {model_id!r} not found for user {user_id!r}"
-            )
-            raise
-        return _to_record(response["Attributes"])
+        cursor = self._conn.execute(
+            "UPDATE models SET status = ?, updated_at = ? WHERE user_id = ? AND model_id = ?",
+            (status, now_iso(), user_id, model_id),
+        )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"model {model_id!r} not found for user {user_id!r}")
+        return self.get(user_id, model_id)
 
     def delete(self, user_id: str, model_id: str) -> None:
-        self._table.delete_item(Key={"PK": user_pk(user_id), "SK": model_sk(model_id)})
+        self._conn.execute(
+            "DELETE FROM models WHERE user_id = ? AND model_id = ?", (user_id, model_id)
+        )
+        self._conn.commit()
 
     def apply_detection(
         self,
@@ -113,37 +109,27 @@ class ModelRepository:
         expected_status: str = "checking",
     ) -> ModelRecord:
         """Write detection results and flip status checking -> ready, idempotently."""
-        try:
-            response = self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": model_sk(model_id)},
-                UpdateExpression=(
-                    "SET #status = :ready, #format = :format, #family = :family, "
-                    "bits = :bits, paramCount = :paramCount, details = :details, "
-                    "updatedAt = :updatedAt"
-                ),
-                ConditionExpression="attribute_exists(PK) AND #status = :expected",
-                ExpressionAttributeNames={
-                    "#status": "status",
-                    "#format": "format",
-                    "#family": "family",
-                },
-                ExpressionAttributeValues={
-                    ":ready": "ready",
-                    ":expected": expected_status,
-                    ":format": format,
-                    ":family": family,
-                    ":bits": decimalize(bits),
-                    ":paramCount": param_count,
-                    ":details": decimalize(details_patch),
-                    ":updatedAt": now_iso(),
-                },
-                ReturnValues="ALL_NEW",
-            )
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                return self.get(user_id, model_id)
-            raise
-        return _to_record(response["Attributes"])
+        current = self.get(user_id, model_id)
+        if current.status != expected_status:
+            return current
+        merged_details = {**current.details, **details_patch}
+        self._conn.execute(
+            """UPDATE models SET status = 'ready', format = ?, family = ?, bits = ?,
+                   param_count = ?, details = ?, updated_at = ?
+               WHERE user_id = ? AND model_id = ?""",
+            (
+                format,
+                family,
+                bits,
+                param_count,
+                json.dumps(merged_details),
+                now_iso(),
+                user_id,
+                model_id,
+            ),
+        )
+        self._conn.commit()
+        return self.get(user_id, model_id)
 
     def update_validation(
         self,
@@ -156,65 +142,47 @@ class ModelRepository:
         preprocess: dict[str, Any],
     ) -> ModelRecord:
         """Merge validation-dataset metadata into `details` without touching other keys."""
-        try:
-            response = self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": model_sk(model_id)},
-                UpdateExpression=(
-                    "SET details.validationDatasetId = :datasetId, "
-                    "details.validationFilename = :filename, "
-                    "details.taskType = :taskType, "
-                    "details.preprocess = :preprocess, "
-                    "updatedAt = :updatedAt"
-                ),
-                ConditionExpression="attribute_exists(PK)",
-                ExpressionAttributeValues={
-                    ":datasetId": validation_dataset_id,
-                    ":filename": validation_filename,
-                    ":taskType": task_type,
-                    ":preprocess": decimalize(preprocess),
-                    ":updatedAt": now_iso(),
-                },
-                ReturnValues="ALL_NEW",
-            )
-        except ClientError as error:
-            raise_not_found_on_condition_failure(
-                error, f"model {model_id!r} not found for user {user_id!r}"
-            )
-            raise
-        return _to_record(response["Attributes"])
-
-    def mark_failed(
-        self, user_id: str, model_id: str, *, code: str, message: str
-    ) -> ModelRecord:
-        response = self._table.update_item(
-            Key={"PK": user_pk(user_id), "SK": model_sk(model_id)},
-            UpdateExpression="SET #status = :failed, details.detectionError = :error, updatedAt = :updatedAt",
-            ConditionExpression="attribute_exists(PK)",
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={
-                ":failed": "failed",
-                ":error": {"code": code, "message": message},
-                ":updatedAt": now_iso(),
-            },
-            ReturnValues="ALL_NEW",
+        current = self.get(user_id, model_id)
+        merged_details = {
+            **current.details,
+            "validationDatasetId": validation_dataset_id,
+            "validationFilename": validation_filename,
+            "taskType": task_type,
+            "preprocess": preprocess,
+        }
+        self._conn.execute(
+            "UPDATE models SET details = ?, updated_at = ? WHERE user_id = ? AND model_id = ?",
+            (json.dumps(merged_details), now_iso(), user_id, model_id),
         )
-        return _to_record(response["Attributes"])
+        self._conn.commit()
+        return self.get(user_id, model_id)
+
+    def mark_failed(self, user_id: str, model_id: str, *, code: str, message: str) -> ModelRecord:
+        current = self.get(user_id, model_id)
+        merged_details = {**current.details, "detectionError": {"code": code, "message": message}}
+        self._conn.execute(
+            """UPDATE models SET status = 'failed', details = ?, updated_at = ?
+               WHERE user_id = ? AND model_id = ?""",
+            (json.dumps(merged_details), now_iso(), user_id, model_id),
+        )
+        self._conn.commit()
+        return self.get(user_id, model_id)
 
 
-def _to_record(item: dict[str, Any]) -> ModelRecord:
+def _to_record(row: sqlite3.Row) -> ModelRecord:
     return ModelRecord(
-        user_id=item["userId"],
-        model_id=item["modelId"],
-        filename=item["filename"],
-        s3_key=item["s3Key"],
-        size_bytes=int(item["sizeBytes"]),
-        format=item["format"],
-        family=item["family"],
-        bits=float(item["bits"]) if item.get("bits") is not None else None,
-        param_count=int(item["paramCount"]) if item.get("paramCount") is not None else None,
-        details=jsonify(item.get("details", {})),
-        status=item["status"],
-        created_at=item["createdAt"],
-        updated_at=item["updatedAt"],
-        ttl=int(item["ttl"]),
+        user_id=row["user_id"],
+        model_id=row["model_id"],
+        filename=row["filename"],
+        s3_key=row["s3_key"],
+        size_bytes=int(row["size_bytes"]),
+        format=row["format"],
+        family=row["family"],
+        bits=row["bits"],
+        param_count=row["param_count"],
+        details=json.loads(row["details"]) if row["details"] else {},
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        ttl=int(row["ttl"]),
     )

@@ -61,9 +61,10 @@ def test_list_for_user_returns_newest_first(table: Any) -> None:
     first = repo.create(user_id, operation_id="op.a", params={}, queue="cpu")
     second = repo.create(user_id, operation_id="op.b", params={}, queue="cpu")
 
-    listed = repo.list_for_user(user_id)
+    listed, next_key = repo.list_for_user(user_id)
 
     assert [job.job_id for job in listed] == [second.job_id, first.job_id]
+    assert next_key is None
 
 
 def test_set_batch_job_id(table: Any) -> None:

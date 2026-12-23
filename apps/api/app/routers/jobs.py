@@ -7,22 +7,21 @@ its API base URL. Sync `def` handlers on purpose — see uploads.py's docstring.
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Annotated, Any
 
 import jsonschema
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from modelforge_catalog import OPERATIONS, check_availability
 from modelforge_catalog.export import build_param_schema
 from modelforge_catalog.job_messages import build_message as build_job_message
 from modelforge_catalog.models import ModelInfo, OperationSpec
-from modelforge_catalog.plans import limits_for
 from modelforge_db.exceptions import NotFoundError
-from modelforge_db.kill_switch import gpu_kill_switch_enabled
 from modelforge_db.records import UserRecord
 from modelforge_db.repositories.job_events import JobEventRepository
 from modelforge_db.repositories.jobs import JobRepository
 from modelforge_db.repositories.models import ModelRepository
-from modelforge_db.repositories.usage import UsageRepository
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
@@ -36,6 +35,7 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 _OPERATIONS_BY_ID: dict[str, OperationSpec] = {op.id: op for op in OPERATIONS}
 _ACTIVE_STATUSES = ("queued", "running")
+_MAX_CONCURRENT_JOBS = 4  # a flat local cap, not a plan-based quota - see create_job below.
 
 
 class _Camel(BaseModel):
@@ -60,12 +60,12 @@ def get_model_repository() -> ModelRepository:
     return ModelRepository()
 
 
-def get_usage_repository() -> UsageRepository:
-    return UsageRepository()
-
-
 def get_gpu_kill_switch() -> bool:
-    return gpu_kill_switch_enabled()
+    """No AWS Batch GPU fleet to pause locally — the local agent always runs GPU jobs
+    on whatever GPU the user's own machine has (or fails per-job if it has none). Kept
+    as a dependency (returning a constant) rather than deleted from the route signature
+    below, so this is a one-line change back if a local equivalent is ever wanted."""
+    return False
 
 
 def get_job_queue(settings: Settings = Depends(get_settings)) -> JobQueueService:  # noqa: B008
@@ -110,7 +110,6 @@ def create_job(
     user: Annotated[UserRecord, Depends(current_user)],
     jobs: Annotated[JobRepository, Depends(get_job_repository)],
     models: Annotated[ModelRepository, Depends(get_model_repository)],
-    usage: Annotated[UsageRepository, Depends(get_usage_repository)],
     job_queue: Annotated[JobQueueService, Depends(get_job_queue)],
     gpu_kill_switch_on: Annotated[bool, Depends(get_gpu_kill_switch)],
 ) -> dict[str, Any]:
@@ -141,29 +140,18 @@ def create_job(
             "GPU jobs are temporarily paused. Please try again later.",
         )
 
-    limits = limits_for(user.plan)
-    active_jobs = [j for j in jobs.list_for_user(user.user_id) if j.status in _ACTIVE_STATUSES]
-    if len(active_jobs) >= limits.max_concurrent_jobs:
+    # No per-plan quota locally — there's no plan, no metering, no marginal cost to a
+    # job on the user's own machine (see docs/ARCHITECTURE.md's billing row). The flat
+    # concurrency cap below exists only so a UI bug or script can't fork unboundedly
+    # many worker subprocesses at once.
+    recent_jobs, _ = jobs.list_for_user(user.user_id, limit=100)
+    active_jobs = [j for j in recent_jobs if j.status in _ACTIVE_STATUSES]
+    if len(active_jobs) >= _MAX_CONCURRENT_JOBS:
         raise ApiError(
             429,
-            "quota_exceeded",
+            "too_many_jobs",
             f"You already have {len(active_jobs)} jobs running or queued "
-            f"(limit for your plan is {limits.max_concurrent_jobs}).",
-        )
-
-    monthly_usage = usage.get(user.user_id, _current_year_month())
-    if operation.queue == "gpu":
-        limit_seconds = limits.monthly_gpu_minutes * 60
-        used_seconds = monthly_usage.gpu_seconds
-    else:
-        limit_seconds = limits.monthly_cpu_minutes * 60
-        used_seconds = monthly_usage.cpu_seconds
-    if used_seconds >= limit_seconds:
-        raise ApiError(
-            429,
-            "quota_exceeded",
-            f"You've used your {operation.queue.upper()} time for this month "
-            f"(limit for your plan is {limit_seconds // 60} minutes).",
+            f"(local limit is {_MAX_CONCURRENT_JOBS} at a time).",
         )
 
     record = jobs.create(
@@ -173,7 +161,6 @@ def create_job(
         queue=operation.queue,
         model_id=body.model_id,
     )
-    usage.increment(user.user_id, _current_year_month(), jobs_run=1)
 
     message = build_job_message(
         job_id=record.job_id,
@@ -186,12 +173,43 @@ def create_job(
     return serialize_job(record, [])
 
 
+def _decode_cursor(cursor: str | None) -> dict[str, Any] | None:
+    if not cursor:
+        return None
+    try:
+        return json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ApiError(status_code=400, code="invalid_cursor", message="Invalid cursor.") from exc
+
+
+def _encode_cursor(key: dict[str, Any] | None) -> str | None:
+    if key is None:
+        return None
+    return base64.urlsafe_b64encode(json.dumps(key, default=str).encode("ascii")).decode("ascii")
+
+
 @router.get("")
 def list_jobs(
     user: Annotated[UserRecord, Depends(current_user)],
     jobs: Annotated[JobRepository, Depends(get_job_repository)],
-) -> list[dict[str, Any]]:
-    return [serialize_job(record, []) for record in jobs.list_for_user(user.user_id)]
+    status: str | None = Query(default=None),
+    operation_id: str | None = Query(default=None, alias="operationId"),
+    date_from: str | None = Query(default=None, alias="dateFrom"),
+    date_to: str | None = Query(default=None, alias="dateTo"),
+    cursor: str | None = Query(default=None),
+) -> dict[str, Any]:
+    records, last_evaluated_key = jobs.list_for_user(
+        user.user_id,
+        status=status,
+        operation_id=operation_id,
+        date_from=date_from,
+        date_to=date_to,
+        exclusive_start_key=_decode_cursor(cursor),
+    )
+    return {
+        "items": [serialize_job(record, []) for record in records],
+        "nextCursor": _encode_cursor(last_evaluated_key),
+    }
 
 
 @router.get("/{job_id}")

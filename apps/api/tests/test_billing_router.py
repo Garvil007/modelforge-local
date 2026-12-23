@@ -1,4 +1,8 @@
-"""POST/GET /billing/* — Stripe is monkeypatched (no network, no real Stripe account
+"""SKIPPED on the local agent: billing.router is no longer mounted by create_app() (no
+accounts, no paid plans locally — see docs/ARCHITECTURE.md's billing row). Kept, not
+deleted, for the AWS deployment path, where this module would still need wiring back in.
+
+POST/GET /billing/* — Stripe is monkeypatched (no network, no real Stripe account
 needed); the fake repos below are the same shape as test_jobs_router.py's."""
 
 from __future__ import annotations
@@ -17,6 +21,10 @@ from app.auth import current_user
 from app.main import app
 from app.rate_limit import get_rate_limit_repository
 from app.routers import billing as billing_router
+
+pytestmark = pytest.mark.skip(
+    reason="billing.router isn't mounted by the local agent's create_app() — see this module's docstring"
+)
 
 client = TestClient(app)
 

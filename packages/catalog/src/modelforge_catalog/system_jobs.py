@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, get_args
 
@@ -40,7 +40,18 @@ def build_message(kind: SystemJobKind, *, user_id: str, model_id: str) -> str:
         model_id=model_id,
         enqueued_at=datetime.now(UTC).isoformat(),
     )
-    return json.dumps(asdict(message))
+    # camelCase on the wire (SQS/local-dispatch message body) — parse_message below reads
+    # userId/modelId/enqueuedAt; asdict() would emit the dataclass's snake_case field names
+    # instead and parse_message would reject every message build_message produces.
+    return json.dumps(
+        {
+            "kind": message.kind,
+            "userId": message.user_id,
+            "modelId": message.model_id,
+            "enqueuedAt": message.enqueued_at,
+            "version": message.version,
+        }
+    )
 
 
 def parse_message(body: str) -> SystemJobMessage:

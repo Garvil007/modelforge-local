@@ -5,10 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "modelforge-db"
 version = "0.1.0"
-description = "Shared single-table DynamoDB repository layer for ModelForge (api + workers)"
+description = "Shared repository layer for ModelForge (api + workers) — SQLite locally, DynamoDB on AWS"
 requires-python = ">=3.11"
 dependencies = [
     "boto3>=1.34",
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]

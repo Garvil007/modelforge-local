@@ -31,18 +31,16 @@ jobs:
             packages/db/pyproject.toml
             apps/api/pyproject.toml
             workers/pyproject.toml
-            infra/pyproject.toml
       - name: Install Python packages (editable, dev extras)
         run: |
           pip install -e "packages/catalog[dev]" -e "packages/db[dev]" \
-            -e "apps/api[dev]" -e "workers[dev]" -e "infra[dev]"
+            -e "apps/api[dev]" -e "workers[dev]"
       - name: ruff + mypy
         run: |
           cd packages/catalog && ruff check . && mypy src && cd -
           cd packages/db && ruff check . && mypy src && cd -
           cd apps/api && ruff check . && mypy app && cd -
-          cd workers && ruff check . && mypy core ops && cd -
-          cd infra && ruff check . && mypy stacks app.py
+          cd workers && ruff check . && mypy core ops
 
   unit-tests-python:
     runs-on: ubuntu-latest
@@ -58,18 +56,16 @@ jobs:
             packages/db/pyproject.toml
             apps/api/pyproject.toml
             workers/pyproject.toml
-            infra/pyproject.toml
       - name: Install Python packages (editable, dev extras)
         run: |
           pip install -e "packages/catalog[dev]" -e "packages/db[dev]" \
-            -e "apps/api[dev]" -e "workers[dev]" -e "infra[dev]"
-      - name: pytest (catalog, db, api, workers, infra)
+            -e "apps/api[dev]" -e "workers[dev]"
+      - name: pytest (catalog, db, api, workers)
         run: |
           cd packages/catalog && python -m pytest && cd -
           cd packages/db && python -m pytest && cd -
           cd apps/api && python -m pytest && cd -
-          cd workers && python -m pytest && cd -
-          cd infra && python -m pytest
+          cd workers && python -m pytest
 
   lint-typecheck-and-unit-test-web:
     runs-on: ubuntu-latest
@@ -132,56 +128,19 @@ jobs:
       - run: npm ci --prefix apps/web
       - run: npm run lhci --prefix apps/web
 
-  cdk-diff-comment:
+  # No AWS deploy-diff job any more (no CDK, no AWS account needed). Vercel's own
+  # GitHub integration posts its own preview-deploy comment on this PR directly —
+  # nothing for this workflow to do once a Vercel project is linked (see
+  # docs/VERCEL_DEPLOYMENT.md). This job just proves the production build stays green,
+  # independent of the lint-typecheck-and-unit-test-web job above building with dev deps.
+  vercel-build-check:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: infra/pyproject.toml
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - run: npm install -g aws-cdk
-      - run: pip install -e "infra[dev]"
-      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
-        with:
-          role-to-assume: arn:aws:iam::${{ secrets.MF_DEV_AWS_ACCOUNT_ID }}:role/modelforge-plan-dev
-          aws-region: us-east-1
-      - name: cdk diff (dev) — read-only, never a deploy
-        working-directory: infra
-        run: cdk diff -c env=dev --all > /tmp/cdk-diff.txt 2>&1 || true
-      - name: Post diff as a PR comment
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
-        with:
-          script: |
-            const fs = require('fs')
-            const diff = fs.readFileSync('/tmp/cdk-diff.txt', 'utf8').slice(0, 60000)
-            const body = `### \`cdk diff\` against dev\n\n<details><summary>Show diff</summary>\n\n\`\`\`\n${diff}\n\`\`\`\n\n</details>`
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            })
-            const existing = comments.find(c => c.body.startsWith('### `cdk diff` against dev'))
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              })
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body,
-              })
-            }
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci --prefix apps/web
+      - run: npm run build --prefix apps/web

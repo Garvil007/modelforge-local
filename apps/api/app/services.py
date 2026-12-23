@@ -7,6 +7,7 @@ splitting before the repetition/complexity is real.
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -19,8 +20,9 @@ from modelforge_catalog.system_jobs import build_message as build_system_job_mes
 from modelforge_catalog.uploads import classify_extension
 from modelforge_db.records import DatasetRecord, JobEventRecord, JobRecord, ModelRecord
 
-from .aws import get_s3_client, get_sqs_client
+from . import local_s3, s3_signing
 from .config import Settings
+from .dispatch import env_for_agent, get_dispatcher
 
 _OPERATIONS_BY_ID = {op.id: op for op in OPERATIONS}
 
@@ -76,98 +78,86 @@ def build_key(user_id: str, kind: str, entity_id: str, safe_name: str) -> str:
 
 
 class StorageService:
-    """Thin S3 multipart wrapper. The API never calls get_object — model bytes are only
-    ever read by workers (see root CLAUDE.md)."""
+    """Local-filesystem object storage, fronted by the same bucket/key shape S3 used.
+
+    Calls `app/local_s3.py`'s in-process helpers directly rather than going out over
+    real HTTP via boto3 — this code runs in the *same process* as that module, so a
+    network round-trip to itself would only add failure modes (and break under
+    `TestClient`, which doesn't bind a real socket). The HTTP surface in
+    `local_s3.py` still exists and still matters: it's what the browser's presigned
+    part PUTs and the worker subprocess's own `boto3` calls actually use, since those
+    run as different processes/clients that can't call Python functions in this one.
+
+    The API never calls get_object — model bytes are only ever read by workers (see
+    root CLAUDE.md)."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._s3 = get_s3_client(settings)
 
     def create_multipart_upload(self, key: str, retention_tag: str) -> str:
-        response = self._s3.create_multipart_upload(
-            Bucket=self._settings.uploads_bucket,
-            Key=key,
-            Tagging=f"retention={retention_tag}",
-        )
-        return str(response["UploadId"])
+        del retention_tag  # was an S3 object tag; nothing reads it locally
+        return local_s3.create_multipart_upload_local(self._settings.uploads_bucket, key)
 
     def presign_part_urls(self, key: str, s3_upload_id: str, total_parts: int) -> list[str]:
-        return [
-            self._s3.generate_presigned_url(
-                "upload_part",
-                Params={
-                    "Bucket": self._settings.uploads_bucket,
-                    "Key": key,
-                    "UploadId": s3_upload_id,
-                    "PartNumber": part_number,
-                },
-                ExpiresIn=self._settings.presign_expiry_seconds,
+        base = self._settings.s3_public_endpoint_url or self._settings.aws_endpoint_url
+        bucket = self._settings.uploads_bucket
+        urls = []
+        for part_number in range(1, total_parts + 1):
+            sig_qs = s3_signing.sign_url(
+                "PUT",
+                bucket,
+                key,
+                expires_in=self._settings.presign_expiry_seconds,
+                upload_id=s3_upload_id,
+                part_number=str(part_number),
             )
-            for part_number in range(1, total_parts + 1)
-        ]
+            urls.append(
+                f"{base}/{bucket}/{key}"
+                f"?uploadId={s3_upload_id}&partNumber={part_number}&{sig_qs}"
+            )
+        return urls
 
     def list_parts(self, key: str, s3_upload_id: str) -> list[dict[str, Any]]:
-        parts: list[dict[str, Any]] = []
-        kwargs: dict[str, Any] = {
-            "Bucket": self._settings.uploads_bucket,
-            "Key": key,
-            "UploadId": s3_upload_id,
-        }
-        while True:
-            response = self._s3.list_parts(**kwargs)
-            parts.extend(response.get("Parts", []))
-            if not response.get("IsTruncated"):
-                return parts
-            kwargs["PartNumberMarker"] = response["NextPartNumberMarker"]
+        del key  # the upload id alone identifies the multipart session on disk
+        return local_s3.list_parts_local(self._settings.uploads_bucket, s3_upload_id)
 
     def complete(self, key: str, s3_upload_id: str, parts: list[dict[str, Any]]) -> int:
-        self._s3.complete_multipart_upload(
-            Bucket=self._settings.uploads_bucket,
-            Key=key,
-            UploadId=s3_upload_id,
-            MultipartUpload={
-                "Parts": [{"ETag": p["ETag"], "PartNumber": p["PartNumber"]} for p in parts]
-            },
+        del parts  # trusted disk state (see local_s3.complete_multipart_upload_local)
+        return local_s3.complete_multipart_upload_local(
+            self._settings.uploads_bucket, s3_upload_id, key
         )
-        head = self._s3.head_object(Bucket=self._settings.uploads_bucket, Key=key)
-        return int(head["ContentLength"])
 
     def abort(self, key: str, s3_upload_id: str) -> None:
-        self._s3.abort_multipart_upload(
-            Bucket=self._settings.uploads_bucket, Key=key, UploadId=s3_upload_id
-        )
+        del key
+        local_s3.abort_multipart_upload_local(self._settings.uploads_bucket, s3_upload_id)
 
     def delete(self, key: str) -> None:
-        self._s3.delete_object(Bucket=self._settings.uploads_bucket, Key=key)
+        local_s3.delete_object_local(self._settings.uploads_bucket, key)
 
     def presign_download(self, bucket: str, key: str, *, expires_in: int) -> str:
-        return str(
-            self._s3.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": bucket, "Key": key},
-                ExpiresIn=expires_in,
-            )
-        )
+        base = self._settings.s3_public_endpoint_url or self._settings.aws_endpoint_url
+        sig_qs = s3_signing.sign_url("GET", bucket, key, expires_in=expires_in)
+        return f"{base}/{bucket}/{key}?{sig_qs}"
 
 
 class JobQueueService:
+    """Dispatches jobs to a local worker subprocess instead of publishing to SQS for
+    AWS Batch — see `app/dispatch.py`'s module docstring for why a subprocess, not an
+    in-process call."""
+
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._sqs = get_sqs_client(settings)
+        self._dispatcher = get_dispatcher()
 
     def enqueue(self, kind: SystemJobKind, *, user_id: str, model_id: str) -> None:
-        self._sqs.send_message(
-            QueueUrl=self._settings.system_jobs_queue_url,
-            MessageBody=build_system_job_message(kind, user_id=user_id, model_id=model_id),
-        )
+        message = build_system_job_message(kind, user_id=user_id, model_id=model_id)
+        self._dispatcher.dispatch_system_job(message, env_overrides=env_for_agent(self._settings))
 
     def enqueue_job(self, message: str, *, queue: Literal["cpu", "gpu"]) -> None:
-        queue_url = (
-            self._settings.cpu_jobs_queue_url
-            if queue == "cpu"
-            else self._settings.gpu_jobs_queue_url
+        job_id = json.loads(message).get("jobId", "")
+        self._dispatcher.dispatch(
+            job_id, message, env_overrides=env_for_agent(self._settings)
         )
-        self._sqs.send_message(QueueUrl=queue_url, MessageBody=message)
 
 
 def serialize_model(record: ModelRecord) -> dict[str, Any]:

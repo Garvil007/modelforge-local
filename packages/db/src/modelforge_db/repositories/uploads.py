@@ -1,22 +1,19 @@
-"""UploadRepository: short-lived S3 multipart upload sessions (2-day TTL)."""
+"""UploadRepository: short-lived local multipart upload sessions. SQLite-backed."""
 
 from __future__ import annotations
 
-from typing import Any
+import sqlite3
 
-from botocore.exceptions import ClientError
-
-from ..client import get_table
 from ..exceptions import NotFoundError
-from ..keys import upload_sk, user_pk
 from ..records import UploadRecord
+from ..sqlite_client import get_connection
 from ..ttl import UPLOAD_SESSION_RETENTION_SECONDS, ttl_from_now
-from .base import new_id, now_iso, raise_not_found_on_condition_failure
+from .base import new_id, now_iso
 
 
 class UploadRepository:
-    def __init__(self, table: Any = None) -> None:
-        self._table = table if table is not None else get_table()
+    def __init__(self, connection: sqlite3.Connection | None = None) -> None:
+        self._conn = connection if connection is not None else get_connection()
 
     def create(
         self,
@@ -36,72 +33,70 @@ class UploadRepository:
         upload_id = new_id()
         timestamp = now_iso()
         ttl = ttl_from_now(UPLOAD_SESSION_RETENTION_SECONDS)
-        item = {
-            "PK": user_pk(user_id),
-            "SK": upload_sk(upload_id),
-            "entityType": "UPLOAD",
-            "userId": user_id,
-            "uploadId": upload_id,
-            "kind": kind,
-            "entityId": entity_id,
-            "filename": filename,
-            "safeName": safe_name,
-            "s3Key": s3_key,
-            "s3UploadId": s3_upload_id,
-            "declaredSize": declared_size,
-            "partSize": part_size,
-            "totalParts": total_parts,
-            "status": "pending",
-            "retentionTag": retention_tag,
-            "createdAt": timestamp,
-            "ttl": ttl,
-        }
-        self._table.put_item(Item=item)
-        return _to_record(item)
+        self._conn.execute(
+            """INSERT INTO uploads
+                (user_id, upload_id, kind, entity_id, filename, safe_name, s3_key,
+                 s3_upload_id, declared_size, part_size, total_parts, status,
+                 retention_tag, created_at, ttl)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+            (
+                user_id,
+                upload_id,
+                kind,
+                entity_id,
+                filename,
+                safe_name,
+                s3_key,
+                s3_upload_id,
+                declared_size,
+                part_size,
+                total_parts,
+                retention_tag,
+                timestamp,
+                ttl,
+            ),
+        )
+        self._conn.commit()
+        return self.get(user_id, upload_id)
 
     def get(self, user_id: str, upload_id: str) -> UploadRecord:
-        response = self._table.get_item(Key={"PK": user_pk(user_id), "SK": upload_sk(upload_id)})
-        item = response.get("Item")
-        if item is None:
+        row = self._conn.execute(
+            "SELECT * FROM uploads WHERE user_id = ? AND upload_id = ?", (user_id, upload_id)
+        ).fetchone()
+        if row is None:
             raise NotFoundError(f"upload {upload_id!r} not found for user {user_id!r}")
-        return _to_record(item)
+        return _to_record(row)
 
     def mark_completed(self, user_id: str, upload_id: str) -> UploadRecord:
-        """Flip pending -> completed. Conditional, so a retried complete call is safe:
-        the second caller gets ConditionalCheckFailedException and should treat that as
-        'already done' rather than an error."""
-        try:
-            response = self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": upload_sk(upload_id)},
-                UpdateExpression="SET #status = :completed",
-                ConditionExpression="attribute_exists(PK) AND #status = :pending",
-                ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={":completed": "completed", ":pending": "pending"},
-                ReturnValues="ALL_NEW",
-            )
-        except ClientError as error:
-            raise_not_found_on_condition_failure(
-                error, f"upload {upload_id!r} not found or already completed"
-            )
-            raise
-        return _to_record(response["Attributes"])
+        """Flip pending -> completed. A retried complete call that finds no pending row
+        to flip is treated as 'already done', not an error — same semantics as the
+        DynamoDB conditional-write version this replaces."""
+        cursor = self._conn.execute(
+            "UPDATE uploads SET status = 'completed' WHERE user_id = ? AND upload_id = ? "
+            "AND status = 'pending'",
+            (user_id, upload_id),
+        )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            return self.get(user_id, upload_id)
+        return self.get(user_id, upload_id)
 
 
-def _to_record(item: dict[str, Any]) -> UploadRecord:
+def _to_record(row: sqlite3.Row) -> UploadRecord:
     return UploadRecord(
-        user_id=item["userId"],
-        upload_id=item["uploadId"],
-        kind=item["kind"],
-        entity_id=item["entityId"],
-        filename=item["filename"],
-        safe_name=item["safeName"],
-        s3_key=item["s3Key"],
-        s3_upload_id=item["s3UploadId"],
-        declared_size=int(item["declaredSize"]),
-        part_size=int(item["partSize"]),
-        total_parts=int(item["totalParts"]),
-        status=item["status"],
-        retention_tag=item["retentionTag"],
-        created_at=item["createdAt"],
-        ttl=int(item["ttl"]),
+        user_id=row["user_id"],
+        upload_id=row["upload_id"],
+        kind=row["kind"],
+        entity_id=row["entity_id"],
+        filename=row["filename"],
+        safe_name=row["safe_name"],
+        s3_key=row["s3_key"],
+        s3_upload_id=row["s3_upload_id"],
+        declared_size=int(row["declared_size"]),
+        part_size=int(row["part_size"]),
+        total_parts=int(row["total_parts"]),
+        status=row["status"],
+        retention_tag=row["retention_tag"],
+        created_at=row["created_at"],
+        ttl=int(row["ttl"]),
     )

@@ -1,6 +1,7 @@
 import { NavLink } from 'react-router-dom'
 import { ThemeToggle } from '../../ui/theme/ThemeToggle'
 import { AccountMenu } from './AccountMenu'
+import { AgentStatusBadge } from './AgentStatusBadge'
 import styles from './Header.module.css'
 
 const NAV_LINKS = [
@@ -29,6 +30,7 @@ export function Header() {
           ))}
         </nav>
         <div className={styles.right}>
+          <AgentStatusBadge />
           <ThemeToggle />
           <AccountMenu />
         </div>

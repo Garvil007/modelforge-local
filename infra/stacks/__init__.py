@@ -1,1 +1,0 @@
-"""ModelForge CDK stacks."""

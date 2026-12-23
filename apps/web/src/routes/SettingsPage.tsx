@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { ConnectionPanel } from '../agent/ConnectionPanel'
 import {
   useClearHfToken,
   useCreateCheckoutSession,
@@ -41,6 +42,8 @@ export function SettingsPage() {
   return (
     <div className={styles.wrap}>
       <h1 className={styles.title}>Settings</h1>
+
+      <ConnectionPanel />
 
       <Panel className={settingsStyles.section}>
         <h2 className={settingsStyles.heading}>Profile</h2>

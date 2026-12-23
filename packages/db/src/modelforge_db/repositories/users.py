@@ -1,23 +1,20 @@
-"""UserRepository: profile CRUD, email lookup, and encrypted Hugging Face token."""
+"""UserRepository: profile CRUD, email lookup, encrypted Hugging Face token. SQLite-backed."""
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from typing import Any
 
-from boto3.dynamodb.conditions import Key
-from botocore.exceptions import ClientError
-
-from ..client import GSI1_NAME, get_table
-from ..encryption import KmsEncryptor
 from ..exceptions import NotFoundError
-from ..keys import email_gsi1pk, profile_sk, user_pk
 from ..records import UserRecord
-from .base import now_iso, raise_not_found_on_condition_failure
+from ..sqlite_client import get_connection
+from .base import now_iso
 
 
 class UserRepository:
-    def __init__(self, table: Any = None) -> None:
-        self._table = table if table is not None else get_table()
+    def __init__(self, connection: sqlite3.Connection | None = None) -> None:
+        self._conn = connection if connection is not None else get_connection()
 
     def create(
         self,
@@ -28,66 +25,49 @@ class UserRepository:
         settings: dict[str, Any] | None = None,
     ) -> UserRecord:
         timestamp = now_iso()
-        item = {
-            "PK": user_pk(user_id),
-            "SK": profile_sk(),
-            "GSI1PK": email_gsi1pk(email),
-            "GSI1SK": user_pk(user_id),
-            "entityType": "USER",
-            "userId": user_id,
-            "email": email,
-            "plan": plan,
-            "settings": settings or {},
-            "createdAt": timestamp,
-            "updatedAt": timestamp,
-        }
-        self._table.put_item(Item=item)
-        return _to_record(item)
+        self._conn.execute(
+            """INSERT INTO users (user_id, email, plan, settings, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (user_id, email, plan, json.dumps(settings or {}), timestamp, timestamp),
+        )
+        self._conn.commit()
+        return self.get_by_id(user_id)
 
     def get_by_id(self, user_id: str) -> UserRecord:
-        response = self._table.get_item(Key={"PK": user_pk(user_id), "SK": profile_sk()})
-        item = response.get("Item")
-        if item is None:
+        row = self._conn.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
             raise NotFoundError(f"user {user_id!r} not found")
-        return _to_record(item)
+        return _to_record(row)
 
     def get_by_email(self, email: str) -> UserRecord | None:
-        response = self._table.query(
-            IndexName=GSI1_NAME,
-            KeyConditionExpression=Key("GSI1PK").eq(email_gsi1pk(email)),
-            Limit=1,
-        )
-        items = response.get("Items", [])
-        return _to_record(items[0]) if items else None
+        row = self._conn.execute(
+            "SELECT * FROM users WHERE email = ? LIMIT 1", (email,)
+        ).fetchone()
+        return _to_record(row) if row is not None else None
 
     def update_settings(self, user_id: str, settings: dict[str, Any]) -> UserRecord:
-        try:
-            response = self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": profile_sk()},
-                UpdateExpression="SET settings = :settings, updatedAt = :updatedAt",
-                ConditionExpression="attribute_exists(PK)",
-                ExpressionAttributeValues={":settings": settings, ":updatedAt": now_iso()},
-                ReturnValues="ALL_NEW",
-            )
-        except ClientError as error:
-            raise_not_found_on_condition_failure(error, f"user {user_id!r} not found")
-            raise
-        return _to_record(response["Attributes"])
+        cursor = self._conn.execute(
+            "UPDATE users SET settings = ?, updated_at = ? WHERE user_id = ?",
+            (json.dumps(settings), now_iso(), user_id),
+        )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"user {user_id!r} not found")
+        return self.get_by_id(user_id)
 
-    def set_hf_token(self, user_id: str, token: str, encryptor: KmsEncryptor) -> None:
+    def set_hf_token(self, user_id: str, token: str, encryptor: Any) -> None:
         ciphertext = encryptor.encrypt(token)
-        try:
-            self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": profile_sk()},
-                UpdateExpression="SET hfTokenCiphertext = :ciphertext, updatedAt = :updatedAt",
-                ConditionExpression="attribute_exists(PK)",
-                ExpressionAttributeValues={":ciphertext": ciphertext, ":updatedAt": now_iso()},
-            )
-        except ClientError as error:
-            raise_not_found_on_condition_failure(error, f"user {user_id!r} not found")
-            raise
+        cursor = self._conn.execute(
+            "UPDATE users SET hf_token_ciphertext = ?, updated_at = ? WHERE user_id = ?",
+            (ciphertext, now_iso(), user_id),
+        )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"user {user_id!r} not found")
 
-    def get_hf_token(self, user_id: str, encryptor: KmsEncryptor) -> str | None:
+    def get_hf_token(self, user_id: str, encryptor: Any) -> str | None:
         record = self.get_by_id(user_id)
         if record.hf_token_ciphertext is None:
             return None
@@ -96,36 +76,31 @@ class UserRepository:
     def set_plan(
         self, user_id: str, plan: str, *, stripe_customer_id: str | None = None
     ) -> UserRecord:
-        """Set the user's plan — the only writer of `plan` is the Stripe webhook handler
-        (`app/routers/billing.py`), never the checkout/portal endpoints themselves, so the
-        UI never shows an upgrade before Stripe actually confirms it."""
-        update_expression = "SET plan = :plan, updatedAt = :updatedAt"
-        values: dict[str, Any] = {":plan": plan, ":updatedAt": now_iso()}
         if stripe_customer_id is not None:
-            update_expression += ", stripeCustomerId = :stripeCustomerId"
-            values[":stripeCustomerId"] = stripe_customer_id
-        try:
-            response = self._table.update_item(
-                Key={"PK": user_pk(user_id), "SK": profile_sk()},
-                UpdateExpression=update_expression,
-                ConditionExpression="attribute_exists(PK)",
-                ExpressionAttributeValues=values,
-                ReturnValues="ALL_NEW",
+            cursor = self._conn.execute(
+                """UPDATE users SET plan = ?, stripe_customer_id = ?, updated_at = ?
+                   WHERE user_id = ?""",
+                (plan, stripe_customer_id, now_iso(), user_id),
             )
-        except ClientError as error:
-            raise_not_found_on_condition_failure(error, f"user {user_id!r} not found")
-            raise
-        return _to_record(response["Attributes"])
+        else:
+            cursor = self._conn.execute(
+                "UPDATE users SET plan = ?, updated_at = ? WHERE user_id = ?",
+                (plan, now_iso(), user_id),
+            )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"user {user_id!r} not found")
+        return self.get_by_id(user_id)
 
 
-def _to_record(item: dict[str, Any]) -> UserRecord:
+def _to_record(row: sqlite3.Row) -> UserRecord:
     return UserRecord(
-        user_id=item["userId"],
-        email=item["email"],
-        plan=item["plan"],
-        settings=dict(item.get("settings", {})),
-        created_at=item["createdAt"],
-        updated_at=item["updatedAt"],
-        hf_token_ciphertext=item.get("hfTokenCiphertext"),
-        stripe_customer_id=item.get("stripeCustomerId"),
+        user_id=row["user_id"],
+        email=row["email"],
+        plan=row["plan"],
+        settings=json.loads(row["settings"]) if row["settings"] else {},
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        hf_token_ciphertext=row["hf_token_ciphertext"],
+        stripe_customer_id=row["stripe_customer_id"],
     )

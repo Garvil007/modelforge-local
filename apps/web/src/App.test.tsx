@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import App from './App'
+import { AgentConnectionProvider } from './agent/AgentConnectionProvider'
 import { AuthProvider } from './auth/AuthProvider'
 import { ThemeProvider } from './ui/theme/ThemeProvider'
 import { ToastProvider } from './ui/toast/ToastProvider'
@@ -15,7 +16,9 @@ function renderApp(initialPath = '/') {
         <ToastProvider>
           <MemoryRouter initialEntries={[initialPath]}>
             <AuthProvider>
-              <App />
+              <AgentConnectionProvider>
+                <App />
+              </AgentConnectionProvider>
             </AuthProvider>
           </MemoryRouter>
         </ToastProvider>
@@ -36,9 +39,11 @@ describe('App', () => {
     expect(screen.getByRole('link', { name: 'ModelForge' })).toBeInTheDocument()
   })
 
-  it('redirects an unauthenticated visitor from /app to /login', async () => {
+  it('serves /app with no account required', async () => {
     renderApp('/app')
-    await waitFor(() => expect(screen.getByRole('heading', { name: 'Log in' })).toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'ModelForge' })).toBeInTheDocument(),
+    )
   })
 
   it('renders a 404 page for unknown routes', async () => {

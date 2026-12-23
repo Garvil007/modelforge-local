@@ -21,6 +21,8 @@ _PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _ISSUER = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_test"
 _CLIENT_ID = "test-client-id"
 _SETTINGS_ENV = {
+    "MF_AUTH_MODE": "cognito",  # the local agent defaults auth_mode to "local" now;
+    # these tests exercise the Cognito path specifically, so they opt back into it.
     "MF_COGNITO_USER_POOL_ID": "us-east-1_test",
     "MF_COGNITO_REGION": "us-east-1",
     "MF_COGNITO_CLIENT_ID": _CLIENT_ID,

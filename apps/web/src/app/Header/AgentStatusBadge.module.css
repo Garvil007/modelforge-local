@@ -1,0 +1,39 @@
+.badge {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.badge:hover {
+  color: var(--ink);
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.badge[data-status='connected'] .dot {
+  background: var(--success, #1a8754);
+}
+
+.badge[data-status='unauthorized'] .dot,
+.badge[data-status='unreachable'] .dot {
+  background: var(--danger, #c0392b);
+}
+
+.badge[data-status='connecting'] .dot {
+  background: var(--warning, #d9a528);
+}
+
+@media (width <= 640px) {
+  .badge span:last-child {
+    display: none;
+  }
+}

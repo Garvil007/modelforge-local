@@ -11,7 +11,7 @@ from fakes import FakeRateLimitRepository
 from fastapi.testclient import TestClient
 from modelforge_catalog.job_messages import parse_message
 from modelforge_db.exceptions import NotFoundError
-from modelforge_db.records import JobEventRecord, JobRecord, ModelRecord, UsageRecord, UserRecord
+from modelforge_db.records import JobEventRecord, JobRecord, ModelRecord, UserRecord
 
 from app.auth import current_user
 from app.main import app
@@ -72,8 +72,31 @@ class _FakeJobRepository:
         except KeyError:
             raise NotFoundError(f"job {job_id!r} not found") from None
 
-    def list_for_user(self, user_id: str, *, limit: int = 50) -> list[JobRecord]:
-        return [r for (u, _), r in self.jobs.items() if u == user_id][:limit]
+    def list_for_user(
+        self,
+        user_id: str,
+        *,
+        limit: int = 10,
+        status: str | None = None,
+        operation_id: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        exclusive_start_key: dict | None = None,
+    ) -> tuple[list[JobRecord], dict | None]:
+        records = [r for (u, _), r in self.jobs.items() if u == user_id]
+        records.sort(key=lambda r: r.created_at, reverse=True)
+        if status:
+            records = [r for r in records if r.status == status]
+        if operation_id:
+            records = [r for r in records if r.operation_id == operation_id]
+        if date_from:
+            records = [r for r in records if r.created_at >= date_from]
+        if date_to:
+            records = [r for r in records if r.created_at <= date_to]
+        start = int(exclusive_start_key["offset"]) if exclusive_start_key else 0
+        page = records[start : start + limit]
+        next_key = {"offset": start + limit} if start + limit < len(records) else None
+        return page, next_key
 
     def update_progress(
         self,
@@ -138,25 +161,6 @@ class _FakeModelRepository:
             raise NotFoundError(f"model {model_id!r} not found") from None
 
 
-class _FakeUsageRepository:
-    def __init__(self, *, cpu_seconds: int = 0, gpu_seconds: int = 0) -> None:
-        self.increments: list[dict[str, Any]] = []
-        self._cpu_seconds = cpu_seconds
-        self._gpu_seconds = gpu_seconds
-
-    def increment(self, user_id: str, year_month: str, *, jobs_run: int = 0, **_: Any) -> None:
-        self.increments.append({"userId": user_id, "yearMonth": year_month, "jobsRun": jobs_run})
-
-    def get(self, user_id: str, year_month: str) -> UsageRecord:
-        return UsageRecord(
-            user_id=user_id,
-            year_month=year_month,
-            jobs_run=0,
-            cpu_seconds=self._cpu_seconds,
-            gpu_seconds=self._gpu_seconds,
-        )
-
-
 class _FakeJobQueue:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str]] = []
@@ -191,14 +195,12 @@ def fakes() -> Any:
     job_repo = _FakeJobRepository()
     job_events = _FakeJobEventRepository()
     model_repo = _FakeModelRepository()
-    usage_repo = _FakeUsageRepository()
     job_queue = _FakeJobQueue()
 
     app.dependency_overrides[current_user] = lambda: _USER
     app.dependency_overrides[jobs_router.get_job_repository] = lambda: job_repo
     app.dependency_overrides[jobs_router.get_job_event_repository] = lambda: job_events
     app.dependency_overrides[jobs_router.get_model_repository] = lambda: model_repo
-    app.dependency_overrides[jobs_router.get_usage_repository] = lambda: usage_repo
     app.dependency_overrides[jobs_router.get_job_queue] = lambda: job_queue
     app.dependency_overrides[jobs_router.get_gpu_kill_switch] = lambda: False
     app.dependency_overrides[get_rate_limit_repository] = FakeRateLimitRepository
@@ -207,7 +209,6 @@ def fakes() -> Any:
         "jobs": job_repo,
         "events": job_events,
         "models": model_repo,
-        "usage": usage_repo,
         "queue": job_queue,
     }
     app.dependency_overrides.clear()
@@ -253,9 +254,9 @@ def test_create_job_rejects_unavailable_operation(fakes: Any) -> None:
     assert response.json()["error"]["code"] == "operation_unavailable"
 
 
-def test_create_job_enforces_quota(fakes: Any) -> None:
+def test_create_job_enforces_local_concurrency_cap(fakes: Any) -> None:
     fakes["models"].models[("user-1", "model-1")] = _model_record()
-    for _ in range(2):  # free plan's max_concurrent_jobs
+    for _ in range(jobs_router._MAX_CONCURRENT_JOBS):
         fakes["jobs"].create(
             "user-1", operation_id="q_int8_dyn", params={}, queue="cpu", model_id="model-1"
         )
@@ -263,10 +264,10 @@ def test_create_job_enforces_quota(fakes: Any) -> None:
         "/jobs", json={"modelId": "model-1", "operationId": "q_int8_dyn", "values": {}}
     )
     assert response.status_code == 429
-    assert response.json()["error"]["code"] == "quota_exceeded"
+    assert response.json()["error"]["code"] == "too_many_jobs"
 
 
-def test_create_job_happy_path_enqueues_and_increments_usage(fakes: Any) -> None:
+def test_create_job_happy_path_enqueues(fakes: Any) -> None:
     fakes["models"].models[("user-1", "model-1")] = _model_record()
     response = client.post(
         "/jobs", json={"modelId": "model-1", "operationId": "q_int8_dyn", "values": {}}
@@ -290,10 +291,6 @@ def test_create_job_happy_path_enqueues_and_increments_usage(fakes: Any) -> None
     assert parsed.user_id == "user-1"
     assert parsed.model_id == "model-1"
     assert parsed.operation_id == "q_int8_dyn"
-
-    assert fakes["usage"].increments == [
-        {"userId": "user-1", "yearMonth": fakes["usage"].increments[0]["yearMonth"], "jobsRun": 1}
-    ]
 
 
 def test_get_job_reconstructs_stages_from_events(fakes: Any) -> None:

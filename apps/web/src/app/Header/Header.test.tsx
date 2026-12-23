@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
+import { AgentConnectionProvider } from '../../agent/AgentConnectionProvider'
 import { AuthProvider } from '../../auth/AuthProvider'
 import { ThemeProvider } from '../../ui/theme/ThemeProvider'
 import { ToastProvider } from '../../ui/toast/ToastProvider'
@@ -12,7 +13,9 @@ function renderHeader() {
       <ToastProvider>
         <MemoryRouter>
           <AuthProvider>
-            <Header />
+            <AgentConnectionProvider>
+              <Header />
+            </AgentConnectionProvider>
           </AuthProvider>
         </MemoryRouter>
       </ToastProvider>

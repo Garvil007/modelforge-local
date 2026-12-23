@@ -1,13 +1,17 @@
-.PHONY: up down api web worker test lint shot shot-stories shot-authed storybook types e2e e2e-jobs lhci load-test
+.PHONY: install agent api web worker test lint shot shot-stories shot-authed storybook types e2e e2e-jobs lhci agent-docker agent-docker-gpu
 
-up:
-	docker compose up -d
+# One-time setup: Python venvs for apps/api + workers, npm install for apps/web.
+# See scripts/install.sh (macOS/Linux) / scripts/install.ps1 (Windows).
+install:
+	bash scripts/install.sh
 
-down:
-	docker compose down
+# Start the local agent (uvicorn). Port/storage dir are configurable via
+# MF_AGENT_PORT / MF_STORAGE_ROOT env vars — see scripts/start-agent.sh.
+agent:
+	bash scripts/start-agent.sh
 
-api:
-	cd apps/api && uvicorn app.main:app --reload --port 8000
+# Kept as an alias: some docs/habits still say "make api".
+api: agent
 
 web:
 	npm run dev --prefix apps/web
@@ -15,12 +19,20 @@ web:
 worker:
 	cd workers && python -m core.runner
 
+# Run the agent in Docker instead of a host venv — see docker-compose.yml and
+# apps/api/Dockerfile. CPU path verified end to end; GPU is config-validated only
+# (no GPU here to run-test it).
+agent-docker:
+	docker compose up agent
+
+agent-docker-gpu:
+	docker compose --profile gpu up agent-gpu
+
 test:
 	cd packages/catalog && python -m pytest
 	cd packages/db && python -m pytest
 	cd apps/api && python -m pytest
 	cd workers && python -m pytest
-	cd infra && python -m pytest
 	npm run test --prefix apps/web
 
 lint:
@@ -28,7 +40,6 @@ lint:
 	cd packages/db && ruff check . && mypy src
 	cd apps/api && ruff check . && mypy app
 	cd workers && ruff check . && mypy core ops
-	cd infra && ruff check . && mypy stacks app.py
 	npm run lint --prefix apps/web
 
 types:
@@ -50,16 +61,10 @@ shot-authed:
 e2e:
 	npm run test:e2e --prefix apps/web
 
-# Requires `make up` (LocalStack) first, and catalog/db/api/workers/dispatcher all
-# installed editable into the same environment (see infra/lambda/dispatcher/pyproject.toml).
+# Full local pipeline test: upload -> detect -> convert -> download against a real
+# agent + worker subprocess, no AWS/LocalStack required any more.
 e2e-jobs:
 	cd workers && python -m pytest tests/test_e2e_quantize.py -v
 
 lhci:
 	npm run lhci --prefix apps/web
-
-# Basic load smoke test of the API (health + catalog only — see scripts/load/api-smoke.js).
-# Requires the k6 binary (https://k6.io) and MF_API_URL, e.g.:
-#   make load-test MF_API_URL=https://dev-api.example.com
-load-test:
-	MF_API_URL=$(MF_API_URL) k6 run scripts/load/api-smoke.js

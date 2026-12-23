@@ -1,0 +1,75 @@
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.heading {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-bold);
+  margin: 0;
+}
+
+.statusRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--font-size-sm);
+  color: var(--muted);
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.dot[data-status='connected'] {
+  background: var(--success, #1a8754);
+}
+
+.dot[data-status='unauthorized'],
+.dot[data-status='unreachable'] {
+  background: var(--danger, #c0392b);
+}
+
+.dot[data-status='connecting'] {
+  background: var(--warning, #d9a528);
+}
+
+.note {
+  color: var(--muted);
+  font-size: var(--font-size-sm);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  align-items: flex-start;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--space-2) var(--space-5);
+  margin: 0;
+}
+
+.grid dt {
+  color: var(--muted);
+  font-size: var(--font-size-sm);
+}
+
+.grid dd {
+  margin: 0;
+  font-size: var(--font-size-sm);
+}

@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { AgentConnectionProvider } from '../agent/AgentConnectionProvider'
 import { authProvider } from '../auth/provider'
 import { AuthProvider } from '../auth/AuthProvider'
 import { ToastProvider } from '../ui/toast/ToastProvider'
@@ -17,7 +18,9 @@ function renderSettings() {
       <ToastProvider>
         <MemoryRouter>
           <AuthProvider>
-            <SettingsPage />
+            <AgentConnectionProvider>
+              <SettingsPage />
+            </AgentConnectionProvider>
           </AuthProvider>
         </MemoryRouter>
       </ToastProvider>

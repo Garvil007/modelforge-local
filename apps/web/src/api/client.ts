@@ -1,6 +1,20 @@
 import type { ApiErrorBody } from './types'
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '/api'
+const DEFAULT_LOCAL_AGENT_URL = 'http://127.0.0.1:8420'
+
+/** The local agent's address. Defaults to its own documented default port (see
+ * `apps/api/app/config.py`'s `agent_port`); overridden by `VITE_API_BASE_URL` for the
+ * legacy same-origin-proxy dev setup, and at runtime once the user pairs with an agent
+ * running on a different port (see `../agent/agentClient.ts`'s `setAgentBaseUrl`). */
+let BASE_URL = import.meta.env.VITE_API_BASE_URL ?? DEFAULT_LOCAL_AGENT_URL
+
+export function setApiBaseUrl(url: string): void {
+  BASE_URL = url
+}
+
+export function getApiBaseUrl(): string {
+  return BASE_URL
+}
 
 export class ApiError extends Error {
   status: number

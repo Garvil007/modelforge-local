@@ -1,11 +1,10 @@
 """Per-user and per-IP rate limiting for sensitive write endpoints (job creation,
 uploads, Hugging Face import, Stripe checkout/portal session creation).
 
-Lambda invocations don't share process memory, so an in-process token bucket wouldn't
-see traffic from other warm instances. `RateLimitRepository` instead counts requests in
-the same DynamoDB table everything else here lives in, via an atomic conditional ADD —
-safe under concurrent requests, no read-modify-write race (see
-packages/db/src/modelforge_db/repositories/rate_limits.py).
+`RateLimitRepository` is an in-process counter (see
+packages/db/src/modelforge_db/repositories/rate_limits.py) — the local agent is one
+long-running process, so there's no cross-instance visibility problem to solve the
+way the original AWS Lambda deployment needed DynamoDB for.
 
 Each limited endpoint gets two independent checks: one keyed by user id and one keyed by
 client IP. The IP check exists because a single user can only ever be caught by the user
@@ -32,16 +31,13 @@ def get_rate_limit_repository() -> RateLimitRepository:
 
 
 def client_ip(request: Request) -> str:
-    """Best-effort real client IP. CloudFront sits in front of API Gateway here (see
-    infra/stacks/web_stack.py) and appends the viewer's address as the *last* entry of
-    `X-Forwarded-For` (any earlier entries are whatever the client itself sent and are
-    attacker-controlled — trusting the leftmost entry lets a client spoof its own IP and
-    bypass this limiter entirely). `request.client.host` would otherwise be CloudFront's
-    own edge IP, not the caller's, so it's only a fallback for local dev / direct calls.
-
-    This still assumes CloudFront is the only path to API Gateway — if the API Gateway
-    default `execute-api` endpoint is ever reachable directly, a caller can inject this
-    header unobstructed."""
+    """Best-effort real client IP. The local agent has no reverse proxy in front of
+    it in the common case — `request.client.host` (the fallback below) is usually
+    exactly right, since the browser connects to `127.0.0.1` directly. The
+    `X-Forwarded-For` path (trusting the *last* entry, since any earlier ones are
+    client-controlled) is kept for anyone who does run this behind a local reverse
+    proxy, but is not the common case any more now that there's no CloudFront/API
+    Gateway in front of it (see docs/MIGRATION_PROGRESS.md)."""
     forwarded = request.headers.get("x-forwarded-for", "")
     if forwarded:
         return forwarded.split(",")[-1].strip()

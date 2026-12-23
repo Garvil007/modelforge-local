@@ -51,17 +51,32 @@ def _secret_path() -> Path:
     return _storage_root() / "s3_shim.key"
 
 
+_MIN_SECRET_LENGTH = 32
+
+
 def load_or_create_shim_secret() -> str:
     path = _secret_path()
-    if path.exists():
-        return path.read_text(encoding="utf-8").strip()
-    secret = secrets.token_urlsafe(32)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(secret, encoding="utf-8")
     try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        os.chmod(path.parent, stat.S_IRWXU)
     except OSError:
         pass
+
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if len(existing) >= _MIN_SECRET_LENGTH:
+            return existing
+        # Empty or truncated (e.g. a prior crash mid-write) — regenerate below
+        # rather than signing with a weak/unusable secret.
+
+    secret = secrets.token_urlsafe(32)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Lost a create race to another process — use whatever it wrote.
+        return path.read_text(encoding="utf-8").strip()
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(secret)
     return secret
 
 

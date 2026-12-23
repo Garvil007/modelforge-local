@@ -28,6 +28,23 @@ from . import s3_signing
 
 _WORKERS_DIR = (Path(__file__).resolve().parents[3] / "workers").resolve()
 
+# A hung or runaway op (stuck download, an infinite loop in a bad model file) would
+# otherwise hold a dispatcher semaphore slot forever — bounded by a total wall-clock
+# timeout instead, past which the subprocess is killed outright.
+_DEFAULT_JOB_TIMEOUT_SECONDS = 6 * 60 * 60
+
+
+def _job_timeout_seconds() -> float:
+    override = os.environ.get("MF_JOB_TIMEOUT_SECONDS")
+    return float(override) if override else _DEFAULT_JOB_TIMEOUT_SECONDS
+
+
+def _job_log_path(env: dict[str, str], job_id: str) -> Path:
+    storage_root = Path(env.get("MF_STORAGE_ROOT", str(Path.home() / ".modelforge")))
+    log_dir = storage_root / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir / f"{job_id}.log"
+
 
 def _workers_python() -> str:
     override = os.environ.get("MF_WORKERS_PYTHON")
@@ -61,18 +78,27 @@ class LocalDispatcher:
     def _run(self, job_id: str, message: str, env_overrides: dict[str, str]) -> None:
         with self._semaphore:
             env = {**os.environ, **env_overrides}
-            process = subprocess.Popen(  # noqa: S603 — fixed argv, no shell, no user-controlled command
-                [_workers_python(), "-m", "core.runner", message],
-                cwd=str(_WORKERS_DIR),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-            with self._lock:
-                self._processes[job_id] = process
-            process.wait()
-            with self._lock:
-                self._processes.pop(job_id, None)
+            log_path = _job_log_path(env, job_id)
+            process = None
+            try:
+                with open(log_path, "wb") as log_file:
+                    process = subprocess.Popen(  # noqa: S603 — fixed argv, no shell, no user-controlled command
+                        [_workers_python(), "-m", "core.runner", message],
+                        cwd=str(_WORKERS_DIR),
+                        env=env,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                    )
+                    with self._lock:
+                        self._processes[job_id] = process
+                    try:
+                        process.wait(timeout=_job_timeout_seconds())
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+            finally:
+                with self._lock:
+                    self._processes.pop(job_id, None)
 
     def is_running(self, job_id: str) -> bool:
         with self._lock:
@@ -92,19 +118,26 @@ class LocalDispatcher:
     def _run_system(self, message: str, env_overrides: dict[str, str]) -> None:
         with self._semaphore:
             env = {**os.environ, **env_overrides}
-            subprocess.run(  # noqa: S603 — fixed argv, no shell, no user-controlled command
-                [
-                    _workers_python(),
-                    "-c",
-                    "import sys\nfrom core import consumer\nconsumer.handle_message(sys.argv[1])\n",
-                    message,
-                ],
-                cwd=str(_WORKERS_DIR),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
+            log_path = _job_log_path(env, f"system-{id(message):x}")
+            with open(log_path, "wb") as log_file:
+                try:
+                    subprocess.run(  # noqa: S603 — fixed argv, no shell, no user-controlled command
+                        [
+                            _workers_python(),
+                            "-c",
+                            "import sys\nfrom core import consumer\n"
+                            "consumer.handle_message(sys.argv[1])\n",
+                            message,
+                        ],
+                        cwd=str(_WORKERS_DIR),
+                        env=env,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                        timeout=_job_timeout_seconds(),
+                    )
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 _dispatcher: LocalDispatcher | None = None

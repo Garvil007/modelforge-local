@@ -32,17 +32,32 @@ def _token_path(settings: Any) -> Path:
     return Path(settings.storage_root) / "agent.token"
 
 
+_MIN_TOKEN_LENGTH = 32
+
+
 def load_or_create_pairing_token(settings: Any) -> str:
     path = _token_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        return path.read_text(encoding="utf-8").strip()
-    token = secrets.token_urlsafe(32)
-    path.write_text(token, encoding="utf-8")
     try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        os.chmod(path.parent, stat.S_IRWXU)
     except OSError:
         pass
+
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if len(existing) >= _MIN_TOKEN_LENGTH:
+            return existing
+        # Empty or truncated (e.g. a prior crash mid-write) — regenerate below
+        # rather than pairing against a weak/unusable token.
+
+    token = secrets.token_urlsafe(32)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Lost a create race to another process — use whatever it wrote.
+        return path.read_text(encoding="utf-8").strip()
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token)
     return token
 
 
